@@ -296,6 +296,8 @@ def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
 
 def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
   queues = _build_queues(ctx)
+  # USB staging can block on compute, so submit compute before its copy queue.
+  queues = dict(sorted(queues.items(), key=lambda item: getattr(Device[item[0][0]], "is_usb", False) and item[0][1].startswith("COPY")))
 
   # wait for the previous (this) schedule run
   fence = make_fence(ctx.slots, num_queues:={dev: len(qs) for dev, qs in ctx.queues.items()})
