@@ -2,7 +2,7 @@ import unittest, io
 from contextlib import redirect_stdout
 from tinygrad import Tensor, dtypes, Device
 from tinygrad.helpers import OSX
-from tinygrad.engine.realize import compile_linear
+from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program
 
 class TestCompileFailures(unittest.TestCase):
@@ -21,7 +21,7 @@ class TestDisassembly(unittest.TestCase):
     c = Tensor([1], dtype=dtypes.float16) + Tensor([1], dtype=dtypes.float16)
     s = c.schedule_linear().src[-1]
     p = to_program(s.src[0], Device[Device.DEFAULT].renderer)
-    lib = Device[Device.DEFAULT].compiler.compile(p.src[3].arg)
+    lib = Device[Device.DEFAULT].compiler.compile(p.src[2].arg)
     out = io.StringIO()
     with redirect_stdout(out): Device[Device.DEFAULT].compiler.disassemble(lib)
     assert "fcvt" not in out.getvalue()

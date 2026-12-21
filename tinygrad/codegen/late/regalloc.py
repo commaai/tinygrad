@@ -1,44 +1,39 @@
 import itertools
-from tinygrad.helpers import dedup
+from tinygrad.helpers import dedup, get_single_element
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
-from tinygrad.renderer.isa import ISARenderer, Register
-from tinygrad.dtype import dtypes, PtrDType
+from tinygrad.renderer.x86 import ISARenderer, vdef, register_choices, LinearContext
 
-PSEUDO_OPS = {Ops.CONST, Ops.NOOP, Ops.AFTER, Ops.BARRIER, Ops.GROUP, Ops.STACK}
+# ops that participate in register allocation
+REGALLOC_OPS = {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END}
 
 class LinearScanRegallocContext:
-  # returns the uop that defines the virtual register
-  def vdef(self, v:Register) -> UOp: return self.uops[self.live_range[v][0]]
-  def __init__(self, uops:list[UOp], ren:ISARenderer):
-    self.uops = uops
+  def __init__(self, ctx:LinearContext, uops:list[UOp], ren:ISARenderer):
+    self.uops = uops = [u for u in uops if u.op in REGALLOC_OPS]
     self.ren = ren
     self.idx = itertools.count()
-    # the label associated with each loop NOTE: this is only used post regalloc and should be removed
-    self.loop_label: dict[UOp, str] = {}
 
     # compute live ranges
-    self.live_range: dict[Register, list[int]] = {}
+    self.live_range: dict[UOp, list[int]] = {}
+    self.defs = [register_choices(u) for u in uops]
+    choices = {p:rs for defs in self.defs for p,rs in defs.items()}
     lr = self.live_range
-    ranges: list[Register] = []
-    for i,u in enumerate(reversed(uops)):
-      if u.op in PSEUDO_OPS: continue
-      defs = u.tag if isinstance(u.tag, tuple) else ()
-      for v in defs + tuple(s.reg for s in dedup(u.src)):
-        if isinstance(v, Register): lr.setdefault(v, []).insert(0, len(uops) - 1 - i)
+    loops: dict[int, int] = {} # the interval of each loop, from its RANGE to the last uop that reads that RANGE
+    for idx,u in reversed(list(enumerate(uops))):
+      defs = tuple(self.defs[idx])
+      for v in defs + tuple(vdef(s) for s in dedup(u.src)):
+        if v is not None: lr.setdefault(v, []).insert(0, idx)
       for v in defs:
-        if v in lr and (n:=max((lr[rng][-1] for rng in ranges if lr[rng][0] <= lr[v][-1] < lr[rng][-1]), default=None)): lr[v].append(n)
-      if u.op is Ops.RANGE: ranges.append(u.reg)
+        if (n:=max((e for s,e in loops.items() if s <= lr[v][-1] < e), default=None)): lr[v].append(n)
+      if u.op is Ops.RANGE: loops[idx] = max(j for j,x in enumerate(uops) if u in x.src)
 
     # allocate registers
-    self.stack_size: int = 0
-    self.locals: dict[UOp, UOp] = {}
-    self.spills: dict[Register, UOp] = {} # mapping from virtual to stack slot
-    self.reals: dict[int, dict[Register, Register]] = {} # mapping from virtual to real at each program point
-    self.insert_before: dict[int, list[tuple[Register, Register]]] = {} # fills to be inserted at each program point
-    live: dict[Register, Register] = {} # mapping from virtual to real that's currently assigned to it
-    live_ins: list[dict[Register, Register]] = [] # mapping from virtual to real at loop entry
+    self.spills: dict[UOp, int] = {} # mapping from virtual to stack offset
+    self.reals: dict[int, dict[UOp, UOp]] = {} # mapping from virtual to real at each program point
+    self.insert_before: dict[int, list[tuple[UOp, UOp]]] = {} # fills to be inserted at each program point
+    live: dict[UOp, UOp] = {} # mapping from virtual to real that's currently assigned to it
+    live_ins: list[dict[UOp, UOp]] = [] # mapping from virtual to real at loop entry
 
-    def alloc(cons:tuple[Register, ...], i:int) -> Register:
+    def alloc(cons:tuple[UOp, ...], i:int) -> UOp:
       live_inv = {v:k for k,v in live.items()}
       # allocate the best register. Registers not in live or not used again are free and have priority,
       # otherwise pick the one with the furthest next use. Regs that appear first in cons have priority in case of a tie
@@ -47,91 +42,74 @@ class LinearScanRegallocContext:
       return live.pop(vreg) if vreg is not None else reg
 
     # assign register to spilled virtual and record load to be emitted before current uop, also assign it a stack slot
-    def fill(v:Register, i:int, cons:tuple[Register, ...]|None=None) -> Register:
-      if v not in self.spills:
-        dt = self.vdef(v).dtype
-        sz = dt.scalar().itemsize * dt.count if not isinstance(dt, PtrDType) else 8
-        offset = self.stack_size + (sz - self.stack_size % sz) % sz
-        self.spills[v] = UOp.const(dtypes.int32, offset)
-        self.stack_size = offset + sz
-      r = alloc(cons if cons is not None else v.cons, i)
+    def fill(v:UOp, i:int, cons:tuple[UOp, ...]|None=None) -> UOp:
+      r = alloc(cons if cons is not None else choices[v], i)
+      if v not in self.spills: self.spills[v] = ctx.assign_spill_slot(r)
       self.insert_before.setdefault(i, []).append((v, r))
       return r
 
     for i,u in enumerate(uops):
-      if u.op in PSEUDO_OPS: continue
       # allocate uses
-      for s in u.src:
-        # HACK: cause of later hacks to lower range
-        if u.op is Ops.END: continue
-        if not isinstance(v:=s.reg, Register): continue
-        if v not in live: live[v] = fill(v, i)
-        self.reals.setdefault(i, {})[v] = live[v]
+      use_vregs = [v for s in u.src if (v:=vdef(s)) is not None]
+      while any(v not in live for v in use_vregs):
+        for v in use_vregs:
+          if v not in live: live[v] = fill(v, i)
+      for v in use_vregs: self.reals.setdefault(i, {})[v] = live[v]
 
       # allocate defs
-      if isinstance(u.tag, tuple):
-        for j,v in enumerate(u.tag):
-          # register should only be defined once
-          assert isinstance(v, Register) and lr[v][0] == i
-          cons = v.cons
-          # two address instructions (src is reused by def) can only coalesce reused src. reused src goes first to get priority in case of a tiebreak
-          if ren.is_two_address(u) and j == 0:
-            uses = tuple(live.get(s.reg) for s in u.src)
-            cons = ((uses[0],) if uses[0] in cons else ()) + tuple(r for r in cons if r not in uses)
-          # HACK: cause the range is missing the comparison
-          live[v] = alloc(cons, i+1 if u.op is not Ops.RANGE else i)
+      if self.defs[i]:
+        for j,v in enumerate(self.defs[i]):
+          if v not in live:
+            cons = choices[v]
+            # two address instructions (src is reused by def) can only coalesce reused src.
+            # reused src goes first to get priority in case of a tiebreak
+            if ren.is_two_address(u) and j == 0:
+              uses = tuple(live.get(src) if (src:=vdef(s)) is not None else None for s in u.src_without_body)
+              cons = ((uses[0],) if uses[0] in cons else ()) + tuple(r for r in cons if r not in uses)
+            live[v] = alloc(cons, i+1)
           self.reals.setdefault(i, {})[v] = live[v]
-
-      # allocate stack array
-      if u.op is Ops.DEFINE_LOCAL:
-        self.locals[u] = UOp.const(dtypes.int32, self.stack_size)
-        self.stack_size += u.dtype.nbytes()
 
       # loop prologue, avoid loading inside the loop
       if u.op is Ops.RANGE:
         # we move to registers vars used in the loop sorted by next use, vars not used in the loop will not be reloaded in the epilogue
-        used_in_loop = [v for v in live.keys() | self.spills.keys() if any(i <= l < lr[u.reg][-1] for l in lr[v])]
-        sorted_uses = sorted(used_in_loop, key=lambda k: (next(l-i for l in lr[k] if l >= i), lr[k][0], k.name, k.index))
-        live_in: dict[Register, Register] = {}
+        used_in_loop = [v for v in live.keys() | self.spills.keys() if any(i <= l < loops[i] for l in lr[v])]
+        sorted_uses = sorted(used_in_loop, key=lambda k: (next(l-i for l in lr[k] if l >= i), lr[k][0], k.key))
+        live_in: dict[UOp, UOp] = {}
         for v in sorted_uses:
           # if all the possible registers are already in live_in there's no space for this var
-          if set(v.cons).issubset(live_in.values()): continue
+          if set(choices[v]).issubset(live_in.values()): continue
           if v not in live: live[v] = fill(v, i)
           live_in[v] = live[v]
         live_ins.append(live_in)
 
-      # loop epilogue, reload registers that were live at loop entry
-      if u.op is Ops.END:
+      # loop epilogue at the loop's last reader, reload registers that were live at loop entry
+      if i in loops.values():
         # TODO: if a uop is in a different reg in live out vs live in move between registers instead of loading
         # TODO: don't reload if first use in loop is a load
-        for v,r in live_ins.pop().items():
-          if v not in live or live[v] != r: live[v] = fill(v, i, (r,))
+        live_in = live_ins.pop()
+        for v,r in live_in.items():
+          if live.get(v) is not r: live[v] = fill(v, i, (r,))
+        # a spilled var that only got a register inside the loop must be forced to reload from spill slot
+        for v in list(live.keys()):
+          if v in self.spills and v not in live_in: live.pop(v)
 
 def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
   i = next(ctx.idx)
-  if x.op in PSEUDO_OPS: return None
   nsrc = []
   for j,s in enumerate(x.src):
     # v here is the virtual defined by the original s as s is the rewritten version
-    if i in ctx.reals and (v:=ctx.uops[i].src[j].reg) in ctx.spills: nsrc.append(ctx.ren.fill(ctx.spills[v], ctx.vdef(v), ctx.reals[i][v]))
+    if (v:=vdef(ctx.uops[i].src[j])) in ctx.reals.get(i, {}): nsrc.append(ctx.reals[i][v].cast(s.dtype))
     else: nsrc.append(s)
-  ndefs = tuple(ctx.reals[i][v] for v in x.tag) if isinstance(x.tag, tuple) else x.tag
-  if x.op is Ops.DEFINE_LOCAL: nx = ctx.ren.isel_matcher.rewrite(ctx.ren.stack_pointer().index(ctx.locals[x], dtype=x.dtype, tag=ndefs))
-  else: nx = x.replace(src=tuple(nsrc), tag=ndefs)
+  nx = x.replace(src=tuple(nsrc))
+  if (defs:=ctx.defs[i]):
+    r, src = tuple(ctx.reals[i][v] for v in defs), nx.src_without_body
+    nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else src[0].ins(nx.body.arg.code, *src[1:], dtype=nx.dtype, regs=r)
 
-  before = [ctx.ren.fill(ctx.spills[v], ctx.vdef(v), r) for v,r in ctx.insert_before.get(i, [])]
-  after = [ctx.ren.spill(ctx.spills[v], nx) for v in x.tag if v in ctx.spills] if isinstance(x.tag, tuple) else []
-
-  # alloc/dealloc stack
-  if ctx.stack_size > 0:
-    sp = ctx.ren.stack_pointer()
-    offset = UOp(Ops.CONST, sp.dtype, arg=ctx.stack_size)
-    if i == 0: before = [ctx.ren.isel_matcher.rewrite(UOp(Ops.SUB, sp.dtype, (sp, offset), tag=sp.tag))] + before
-    elif i == len(ctx.uops) - 2: before += [ctx.ren.isel_matcher.rewrite(UOp(Ops.ADD, sp.dtype, (sp, offset), tag=sp.tag))]
+  before = [ctx.ren.fill(ctx.spills[v], ctx.uops[ctx.live_range[v][0]], r) for v,r in ctx.insert_before.get(i, [])]
+  after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if v in ctx.spills]
 
   return nx, before + [nx] + after
 
 pm_regalloc_rewrite = PatternMatcher([
-  (UPat({Ops.INS, Ops.RANGE, Ops.END, Ops.DEFINE_REG, Ops.DEFINE_LOCAL, Ops.PARAM, Ops.DEFINE_VAR, Ops.SPECIAL} | PSEUDO_OPS, name="x"),
-   regalloc_rewrite),
+  (UPat(REGALLOC_OPS, name="x"), regalloc_rewrite),
 ])

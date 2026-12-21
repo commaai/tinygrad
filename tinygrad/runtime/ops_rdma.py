@@ -1,106 +1,119 @@
 from __future__ import annotations
-import mmap, struct, functools
 from typing import cast
-from tinygrad.uop.ops import sint
-from tinygrad.runtime.support.hcq import HCQCompiled, HCQAllocatorBase, HCQAllocator, HWQueue, HCQBuffer, FileIOInterface
-from tinygrad.runtime.support.system import System, PCIIfaceBase, PCIAllocationMeta
-from tinygrad.runtime.support.memory import VirtMapping, AddrSpace
-from tinygrad.runtime.support.mlx.mlxdev import MLXDev, MLXQP
-from tinygrad.helpers import unwrap, to_be32, to_be64
+import functools, struct, operator, re
+from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, Device
+from tinygrad.dtype import AddrSpace as DTypeAddrSpace, dtypes, DType
+from tinygrad.helpers import round_up, ceildiv, unwrap, to_tuple
+from tinygrad.runtime.autogen import bnxt
+from tinygrad.runtime.support.rdma.bnxtdev import BNXTDev, BNXTQP, db_value, send_wqe, recv_wqe, WQE_SIZE, RING_ENTRIES, CQ_ENTRIES, MTU
+from tinygrad.codegen.hcq2 import to_name
+from tinygrad.runtime.support.memory import AddrSpace, MemoryManager
+from tinygrad.runtime.support.system import PCIIfaceBase, System, filter_visible_devices
+from tinygrad.uop.ops import KernelInfo, UOp
 
-class RDMACopyQueue(HWQueue):
-  def __init__(self, dev:RDMADevice):
-    self.dev = dev
-    super().__init__()
+RDMA_CHUNK = 1 << 30 # a wqe length is 32 bits
 
-  def _wqe_data(self, buf:HCQBuffer, sz:int, nic:RDMADevice) -> bytes:
-    cast(HCQAllocatorBase, nic.allocator).map(buf)
-    return struct.pack('>IIQ', sz, buf.mappings[nic].meta, buf.mappings[nic].va_addr + (buf.va_addr - buf.base.va_addr))
+BNXT_IDS = (0x14e4, ((0xffff, (0x1760,)),), 0x02) # vendor, (mask, device ids), base class
 
-  def encode_ring(self, hwq:HWQueue, dev:HCQCompiled, iface:MLXIface, qp:MLXQP, cq_buf:HCQBuffer, head:sint, ring_uar:bool=False):
-    for buf in [iface.dbr_buf, cq_buf] + ([iface.uar_buf] if ring_uar else []): cast(HCQAllocator, dev.allocator).map(buf)
-    hwq.write(iface.dbr_buf.offset(qp.qp_dbr + (4 if ring_uar else 0)), to_be32(head + 1))
-    if ring_uar: hwq.write(iface.uar_buf.offset(0x800), to_be64(((head << 8) | 0x0a) << 32 | ((qp.qp_info['qpn'] << 8) | 2)), b64=True)
-    hwq.poll_bit(cq_buf.offset((head & (qp.cq_size - 1)) * 64 + 60, 4), ((head >> (qp.cq_size.bit_length() - 1)) & 1) << 24, mask=0x01000000)
-    hwq.write(iface.dbr_buf.offset(qp.cq_dbr), to_be32((head + 1) & 0xFFFFFF))
-    return self
+class BNXTIface(PCIIfaceBase):
+  def __init__(self, dev:RDMADevice, index:int):
+    super().__init__(dev, index, *BNXT_IDS[:2], vram_bar=2, va_start=MemoryManager.va_allocator.base, va_size=MemoryManager.va_allocator.size,
+                     dev_impl_t=BNXTDev, base_class=BNXT_IDS[2])
+  def device_fini(self): self.dev_impl.fini()
 
-  def copy(self, dest:HCQBuffer, src:HCQBuffer, sz:int):
-    src_qp, dest_qp, _, _ = self.dev.iface.connect(remote_nic:=unwrap(dest.owner).rdma_dev())
+  @functools.cached_property
+  def doorbell(self) -> Buffer:
+    off = self.dev_impl.db_off & ~0xfff
+    return self.buffer(self.pci_dev.map_bar(2, off=off, size=0x1000), [self.pci_dev.bar_info(2)[0] + off], snooped=False)
 
-    sq_wqe = bytearray(64)
-    sq_wqe[4:8] = struct.pack('>I', (src_qp.qp_info['qpn'] << 8) | 2)
-    sq_wqe[11] = 0x08 # CE: signal completion
-    sq_wqe[16:32] = self._wqe_data(src, sz, self.dev)
+class BNXTAllocator(Allocator):
+  def _alloc(self, size:int, options:BufferSpec) -> BufferStorage: # sysmem: the counters, the batch slots, the timeline
+    return self.dev.iface.storage(*self.dev.iface.pci_dev.alloc_sysmem(round_up(size, 0x1000)))
+  def _copyin(self, dest:BufferStorage, src:memoryview): unwrap(dest.host)[:len(src)] = src
+  def _map(self, buf:Buffer) -> BufferStorage: # a memory region over the buffer's pages, keyed at the gpu virtual address
+    iface = getattr(Device[buf.device], "iface", None)
+    if not isinstance(iface, PCIIfaceBase) or iface.host != self.dev.iface.host: raise RuntimeError("RDMA requires memory on its node")
+    mapping = buf.meta.mapping # the nic reaches vram over pcie: the bar, even where gpus reach each other over xgmi
+    paddrs = mapping.paddrs if mapping.aspace is AddrSpace.SYS else PCIIfaceBase.p2p_paddrs(iface, mapping.paddrs)[0]
+    align = buf._buf | functools.reduce(operator.or_, (p | s for p, s in paddrs)) # every address a multiple of the page: fewer pbl entries
+    log_page = max(l for l in (12, 13, 16, 18, 20, 21, 22, 30) if not align & ((1 << l) - 1)) # the page sizes the nic has
+    key = self.dev.iface.dev_impl.register_mem([p + off for p, size in paddrs for off in range(0, size, 1 << log_page)],
+                                              mapping.size, log_page, va=buf._buf)
+    return BufferStorage(key, key)
+  def _offset(self, buf, size:int, offset:int): return buf
+  def _unmap(self, storage:BufferStorage): self.dev.iface.dev_impl.unregister_mem(storage.meta)
 
-    self.q(remote_nic, bytes(sq_wqe), self._wqe_data(dest, sz, remote_nic))
-    return self
+@functools.cache
+def rdma_nic_for(dev, anchor) -> RDMADevice|None:
+  def node(s:str) -> str: return ":".join(s.split(":")[:3]) if s.startswith("remote:") else ""
+  def bus(s:str) -> int: return int(re.findall(r":([0-9a-f]{2}):[0-9a-f]{2}\.[0-7]", s)[-1], 16)
+  gpu = dev.iface.pci_dev.pcibus
+  try: nics = [(i, n) for i, (_, n) in enumerate(filter_visible_devices(System.list_devices(*BNXT_IDS), "RDMA")) if node(n) == node(gpu)]
+  except RuntimeError: return None # no pcie on this machine
 
-  def _submit(self, dev:RDMADevice):
-    for remote_nic, sq_wqe, rq_wqe in zip(self._q[0::3], self._q[1::3], self._q[2::3]):
-      src_qp, dest_qp, _, _ = dev.iface.connect(remote_nic)
-      assert src_qp.head + 1 - to_be32(src_qp.dev.dbr[src_qp.qp_dbr // 4 + 1]) <= (1 << src_qp.log_sq_size), "SQ ring full"
-      assert src_qp.head + 1 - to_be32(dest_qp.dev.dbr[dest_qp.qp_dbr // 4]) <= (1 << dest_qp.log_rq_size), "RQ ring full"
-      dest_qp.qp_buf.view((src_qp.head & ((1 << dest_qp.log_rq_size) - 1)) * 16, 16)[:] = rq_wqe
-      sq_view = src_qp.qp_buf.view(src_qp.sq_offset + (src_qp.head & ((1 << src_qp.log_sq_size) - 1)) * 64, 64)
-      sq_view[:] = struct.pack('>I', (src_qp.head << 8) | 0x0a) + sq_wqe[4:]
-      src_qp.head += 1
+  # the closest nic to the anchor on dev's node
+  return cast(RDMADevice, Device[f"RDMA:{min(nics, key=lambda x: abs(bus(x[1]) - bus(anchor.iface.pci_dev.pcibus)))[0]}"]) if nics else None
 
-class MLXIface(PCIIfaceBase):
-  def __init__(self, dev:RDMADevice, dev_id:int):
-    cl, pcibus = System.list_devices(vendor=0x15b3, devices=((0xffff, (0x101b,)),))[dev_id]
-    self.dev = dev
-    self.pci_dev = cl("mlx", pcibus)
-    self.mlx_dev = MLXDev(self.pci_dev, ip=f"10.0.0.{dev_id}")
-    self.uar_buf = self._buf([self.mlx_dev.pci_dev.bar_info(0)[0] + self.mlx_dev.uar * 0x1000])
-    self.dbr_buf = self._buf(self.mlx_dev.dbr_paddrs)
+class RDMADevice(Compiled):
+  ifaces = [BNXTIface]
 
-  def is_bar_small(self) -> bool: return False
+  def __init__(self, device:str):
+    self.iface = self._select_iface(device)
+    super().__init__(device, BNXTAllocator(self), None)
 
-  def _buf(self, paddrs:list[int]) -> HCQBuffer:
-    va = FileIOInterface.anon_mmap(0, size:=len(paddrs) * 0x1000, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, 0)
-    mapping = VirtMapping(va, size, [(p, 0x1000) for p in paddrs], AddrSpace.SYS, uncached=True, snooped=True)
-    return HCQBuffer(va, size, meta=PCIAllocationMeta(mapping, has_cpu_mapping=False), owner=self.dev)
+# *****************
+# UOps implementation
 
-  @functools.cache
-  def connect(self, remote_nic:RDMADevice) -> tuple[MLXQP, MLXQP, HCQBuffer, HCQBuffer]:
-    src_qp, dest_qp = MLXQP(self.mlx_dev, log_sq_size=7, log_rq_size=7), MLXQP(remote_nic.iface.mlx_dev, log_sq_size=7, log_rq_size=7)
-    src_qp.connect(dest_qp)
-    dest_qp.connect(src_qp)
-    return src_qp, dest_qp, self._buf(src_qp.cq_paddrs), remote_nic.iface._buf(dest_qp.cq_paddrs)
+@functools.cache
+def rdma_qp(pair:tuple[str, str]) -> dict[str, BNXTQP]:
+  # one qp per gpu pair
+  nics = [unwrap(rdma_nic_for(Device[d], Device[min(pair)])) for d in pair]
+  qps = {nic.device: BNXTQP(nic.iface.dev_impl) for nic in nics}
+  for nic, q in zip(nics, qps.values()):
+    bufs = {name: nic.iface.buffer(getattr(q, name).ring, getattr(q, name).paddrs) for name in ("sq", "rq", "scq", "rcq")}
+    bufs |= {name: Buffer(nic.device, 8, initial_value=bytes(8)) for name in ("sq_seq", "rq_seq", "psn")} | {"db": nic.iface.doorbell}
+    Compiled.link_bufs |= {to_name(nic.device, *pair, n): b for n, b in bufs.items()}
+  for a, b in (nics, nics[::-1]): qps[a.device].connect(qps[b.device].qpn, b.iface.dev_impl.local_gid, b.iface.dev_impl.mac)
+  return qps
 
-class RDMAAllocator(HCQAllocatorBase):
-  def __init__(self, dev:RDMADevice): super().__init__(dev, batch_cnt=0)
+def rdma_mem(nic:str, pair:tuple[str, str], name:str, size:int, dtype:DType=dtypes.uint8) -> UOp:
+  return UOp.extern((size,), dtype, nic, to_name(*pair, name))
+def rdma_ring(nic:str, pair:tuple[str, str], is_recv:bool) -> UOp:
+  return rdma_mem(nic, pair, "rq" if is_recv else "sq", RING_ENTRIES * (WQE_SIZE if is_recv else WQE_SIZE + 8))
+def rdma_cq(nic:str, pair:tuple[str, str], is_recv:bool) -> UOp: return rdma_mem(nic, pair, "rcq" if is_recv else "scq", CQ_ENTRIES * 32)
+def rdma_seq(nic:str, pair:tuple[str, str], is_recv:bool) -> UOp: return rdma_mem(nic, pair, "rq_seq" if is_recv else "sq_seq", 1, dtypes.uint64)
+def rdma_psn(nic:str, pair:tuple[str, str]) -> UOp: return rdma_mem(nic, pair, "psn", 1, dtypes.uint64) # the next psn of the sends
+def rdma_db(nic:str, pair:tuple[str, str]) -> UOp: return rdma_mem(nic, pair, "db", 0x1000)
 
-  def _map(self, buf:HCQBuffer) -> HCQBuffer:
-    owner = unwrap(buf.base.owner)
-    bar, paddrs = owner.iface.pci_dev.bar_info(owner.iface.vram_bar)[0], buf.base.meta.mapping.paddrs  # type: ignore[attr-defined]
-    page_sz = (2 << 20) if min(sz for _, sz in paddrs) >= (2 << 20) else (4 << 10)
-    pages = [bar + p + off for p, sz in paddrs for off in range(0, sz, page_sz)]
-    return HCQBuffer(bar + paddrs[0][0], buf.base.size, owner=owner,
-                     meta=self.dev.iface.mlx_dev.register_mem(pages, len(pages) * page_sz, page_sz.bit_length() - 1))
+@functools.cache
+def rdma_kernel(gpu:str, is_recv:bool, qpn:int, cq_id:int) -> UOp:
+  ring = UOp.param(1, dtypes.uint64, RING_ENTRIES * (WQE_SIZE + 8) // 8, gpu, volatile=True)
+  cq, db = UOp.param(2, dtypes.uint16, CQ_ENTRIES * 16, gpu, volatile=True), UOp.param(5, dtypes.uint64, 1, gpu, volatile=True)
+  seq, psn = UOp.param(3, dtypes.uint64, 1, gpu), UOp.param(4, dtypes.uint64, 1, gpu)
+  va, key, size = (UOp.param(i, dtypes.uint64, addrspace=DTypeAddrSpace.ALU) for i in (6, 7, 8))
 
-  def _do_free(self, buf:HCQBuffer, options): self.dev.iface.mlx_dev.unregister_mem(buf.meta)
-  def _unmap(self, mb): self.dev.iface.mlx_dev.unregister_mem(mb.meta)
+  r = UOp.range(ceildiv(size, RDMA_CHUNK), 0, dtype=dtypes.uint64)
+  n, p, off = seq.after(r).index(0).load(), psn.after(r).index(0).load(), r * RDMA_CHUNK
+  slot, nb = n % RING_ENTRIES, (size - off).minimum(RDMA_CHUNK)
+  packets = ceildiv(nb, MTU)
 
-  def _transfer(self, dest:HCQBuffer, src:HCQBuffer, sz:int, src_dev:HCQCompiled, dest_dev:HCQCompiled):
-    # sync device
-    src_q = unwrap(dest_dev.hw_compute_queue_t)().wait(src_dev.timeline_signal, src_dev.timeline_value - 1)
-    dest_q = unwrap(dest_dev.hw_compute_queue_t)().wait(dest_dev.timeline_signal, dest_dev.timeline_value - 1)
+  # a send also fills in its msn entry: the slot, the psn after it, its first psn
+  wqe = (struct.unpack_from("<Q", (recv_wqe if is_recv else send_wqe)(0, 0, 0))[0], 0 if is_recv else nb, 0, 0, va + off, nb << 32 | key)
+  msn = ring.index(RING_ENTRIES * WQE_SIZE // 8 + slot).store(slot << 48 | (p + packets & 0xffffff) << 24 | p & 0xffffff)
+  posted = UOp.group(*[ring.index(slot * (WQE_SIZE // 8) + k).store(w) for k, w in enumerate(wqe)], None if is_recv else msn).barrier(arg="system")
 
-    # rdma body + encode doorbell rings
-    src_qp, dest_qp, src_cq_buf, dest_cq_buf = self.dev.iface.connect(remote_nic:=dest_dev.rdma_dev())
-    RDMACopyQueue(self.dev).copy(dest, src, sz) \
-                           .encode_ring(src_q, src_dev, self.dev.iface, src_qp, src_cq_buf, src_qp.head, ring_uar=True) \
-                           .encode_ring(dest_q, dest_dev, remote_nic.iface, dest_qp, dest_cq_buf, src_qp.head) \
-                           .submit(self.dev)
+  rung = db.after(posted).index(0).store(db_value(qpn, bnxt.DBC_DBC_TYPE_RQ if is_recv else bnxt.DBC_DBC_TYPE_SQ, (n + 1) % RING_ENTRIES,
+                                                  (n + 1) // RING_ENTRIES & 1))
+  cqe = cq.after(rung, loop:=UOp.loop(1)).index((n % CQ_ENTRIES) * 16 + 12).load()
+  done = cqe.backedge(loop, cqe.ne((n // CQ_ENTRIES & 1 ^ 1 | (2 if is_recv else 0)).cast(dtypes.uint16))).barrier(arg="system")
+  acked = db.after(done).index(0).store(db_value(cq_id, bnxt.DBC_DBC_TYPE_CQ, (n + 1) % CQ_ENTRIES, (n + 1) // CQ_ENTRIES & 1))
+  bumped = UOp.group(seq.after(acked).index(0).store(n + 1), None if is_recv else psn.after(acked).index(0).store(p + packets))
+  return bumped.end(r).sink(arg=KernelInfo("rdma_recv" if is_recv else "rdma_send", opts_to_apply=()))
 
-    # signal completion
-    src_q.signal(src_dev.timeline_signal, src_dev.next_timeline()).submit(src_dev)
-    dest_q.signal(dest_dev.timeline_signal, dest_dev.next_timeline()).submit(dest_dev)
-
-class RDMADevice(HCQCompiled):
-  def __init__(self, device:str=""):
-    self.device_id = int(device.split(":")[1]) if ":" in device else 0
-    self.iface = MLXIface(self, self.device_id)
-    super().__init__(device, RDMAAllocator(self), [], None, signal_t=None)
+def rdma_copy(buf:UOp, nic:RDMADevice, pair:tuple[str, str], is_recv:bool) -> UOp:
+  qp, db_off = rdma_qp(pair)[nic.device], nic.iface.dev_impl.db_off & 0xfff
+  seq, gpu = rdma_seq(nic.device, pair, is_recv), to_tuple(buf.device)[0]
+  return rdma_kernel(gpu, is_recv, qp.qpn, qp.rcq_id if is_recv else qp.scq_id).call(buf, rdma_ring(nic.device, pair, is_recv).bitcast(dtypes.uint64),
+    rdma_cq(nic.device, pair, is_recv).bitcast(dtypes.uint16), seq, rdma_psn(nic.device, pair),
+    rdma_db(nic.device, pair)[db_off:db_off + 8].bitcast(dtypes.uint64), buf.getaddr(gpu), buf.storage_base.getaddr(nic.device),
+    UOp.const(buf.nbytes(), dtypes.uint64))

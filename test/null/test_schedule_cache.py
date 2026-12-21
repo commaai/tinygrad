@@ -1,7 +1,8 @@
 import unittest
-from tinygrad import Tensor, Variable, Context
+from unittest.mock import patch
+from tinygrad import Tensor, Variable, Context, Device
 from tinygrad.helpers import cpu_events
-from tinygrad.schedule import schedule_cache
+from tinygrad.codegen import schedule_cache
 
 def schedule_one():
   Tensor([1]).schedule_linear()
@@ -12,8 +13,18 @@ class TestScheduleCache(unittest.TestCase):
     x = Tensor.ones(10).contiguous().realize()
 
     t = x + Tensor(v.bind(42))
-    _, var_vals = t.linear_with_vars()
-    self.assertEqual(var_vals, {'pos': 42})
+    _, externs = t.linear_with_externs()
+    self.assertEqual({x.expr: x.arg.val for x in externs if x.is_bound_var}, {'pos': 42})
+
+  @Context(SCACHE=1)
+  def test_view_offset_not_in_cache_key(self):
+    # every use of a contiguous view is the same input, so slices at different offsets share one schedule
+    x = Tensor.arange(16).float().clone().realize()
+    schedule_cache.clear()
+    for start in (1, 2, 3):
+      v = x[start:start+4]
+      (v.contiguous() + v).realize()
+      self.assertEqual(sum(isinstance(k, bytes) for k in schedule_cache), 1)
 
   def test_disable_schedule_cache(self):
     schedule_cache.clear()
@@ -24,7 +35,7 @@ class TestScheduleCache(unittest.TestCase):
     with Context(SCACHE=1):
       schedule_one()
       schedule_one()
-    self.assertEqual(len(schedule_cache), 1)
+    self.assertEqual(len(schedule_cache), 1)  # one body schedule
 
     # test read
     with Context(PROFILE=1):
@@ -36,6 +47,19 @@ class TestScheduleCache(unittest.TestCase):
       with Context(SCACHE=1): schedule_one()
       num_events_cache = len(cpu_events)
     self.assertLess(num_events_cache, num_events_no_cache)
+
+class TestMethodCache(unittest.TestCase):
+  def test_nested_methodcache(self):
+    a,b,c,d = Tensor([1]), Tensor([2]), Tensor([3]), Tensor([4])
+    ((a+b)+(a+b)).realize()
+    with patch.object(Device[Device.DEFAULT].compiler, "compile_cached", None):
+      ((c+d)+(c+d)).realize()
+
+  def test_nested_methodcache_swap(self):
+    a,b,c,d = Tensor([1]), Tensor([2]), Tensor([3]), Tensor([4])
+    ((a+b)+(c+d)).realize()
+    with patch.object(Device[Device.DEFAULT].compiler, "compile_cached", None):
+      ((c+d)+(a+b)).realize()
 
 if __name__ == "__main__":
   unittest.main()
