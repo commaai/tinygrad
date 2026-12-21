@@ -1,12 +1,19 @@
 # mypy: ignore-errors
 from __future__ import annotations
-import ctypes, struct, functools, os, mmap
-from tinygrad.runtime.autogen.am import am
+import ctypes, struct, functools, os, mmap, tempfile
+from tinygrad.runtime.autogen.am import am, smu_14_0_2
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.support.amd import AMDReg, import_asic_regs
 from test.mockgpu.amd.amdgpu import AMDGPU
 
-VRAM_SIZE = 512 << 20
+VRAM_SIZE, FB_BASE = 512 << 20, 0x8000 << 24
+
+def memfd(name:str) -> int:
+  if hasattr(os, "memfd_create"): return os.memfd_create(name)
+  # macos has no memfd_create, use an unlinked temp file
+  fd, path = tempfile.mkstemp(prefix=name)
+  os.unlink(path)
+  return fd
 
 IP_VERSIONS = {
   am.GC_HWIP: (12, 0, 0), am.SDMA0_HWIP: (7, 0, 0), am.MMHUB_HWIP: (4, 1, 0), am.NBIO_HWIP: (6, 3, 1),
@@ -75,6 +82,7 @@ class MockMMU:
         paddr = pa + (addr - tva)
         if not is_sys: return self.gpu.vram_addr + paddr
         return self.paddr_to_host(paddr)
+    if self.gpu.host_dma: return addr
     raise ValueError(f"addr {addr:#x} not mapped (sys_aperture=[{sys_lo:#x}, {sys_hi:#x}])")
 
 class MockIPBlock:
@@ -144,7 +152,10 @@ class MockSMU(MockIPBlock):
 
   def write(self, reg:int, val:int):
     super().write(reg, val)
-    if reg == self._c2pmsg_66 or reg == self._c2pmsg_75: self._msg_pending = True
+    if reg == self._c2pmsg_66 or reg == self._c2pmsg_75:
+      self._msg_pending = True
+      if val == smu_14_0_2.PPSMC_MSG_GetDpmFreqByIndex:
+        self.mmio.regs[self._c2pmsg_82] = 2 if self.mmio.regs.get(self._c2pmsg_82, 0) & 0xffff == 0xff else 1000
     if (reg == self._c2pmsg_90 or reg == self._c2pmsg_54) and val == 0: self._msg_pending = False
 
 class MockSDMA(MockIPBlock):
@@ -206,11 +217,12 @@ class MockGMC(MockIPBlock):
     self._inv_ack = self.reg('regMMVM_INVALIDATE_ENG17_ACK')
     self._inv_sem = self.reg('regMMVM_INVALIDATE_ENG17_SEM')
     self._inv_req = self.reg('regMMVM_INVALIDATE_ENG17_REQ')
-    self._fb_loc_top = self.reg('regMMMC_VM_FB_LOCATION_TOP')
+    self._fb_loc_base, self._fb_loc_top = self.reg('regMMMC_VM_FB_LOCATION_BASE'), self.reg('regMMMC_VM_FB_LOCATION_TOP')
 
   def read(self, reg:int) -> int:
     if reg == self._inv_ack or reg == self._inv_sem: return 0x1
-    if reg == self._fb_loc_top: return VRAM_SIZE >> 24
+    if reg == self._fb_loc_base: return FB_BASE >> 24
+    if reg == self._fb_loc_top: return (FB_BASE + VRAM_SIZE) >> 24
     return super().read(reg)
 
   def write(self, reg:int, val:int):
@@ -241,14 +253,14 @@ class MockMMIOInterface:
       for addr in block.addrs: self._addr_block.setdefault(addr, block)
 
   def __getitem__(self, index:int|slice) -> int|list[int]:
-    if isinstance(index, slice): return [self[i] for i in range(index.start or 0, index.stop or 0, index.step or 1)]  # type: ignore[misc]
+    if isinstance(index, slice): return [self[i] for i in range(index.start or 0, index.stop or 0, index.step or 1)]
     if index == 0xde3: return VRAM_SIZE >> 20
     if block := self._addr_block.get(index): return block.read(index)
     return self.regs.get(index, 0)
 
   def __setitem__(self, index:int|slice, val:int|list[int]|tuple[int, ...]):
     if isinstance(index, slice):
-      vals = val if isinstance(val, (list, tuple)) else [val] * ((index.stop - index.start) // (index.step or 1))  # type: ignore[operator]
+      vals = val if isinstance(val, (list, tuple)) else [val] * ((index.stop - index.start) // (index.step or 1))
       for i, v in zip(range(index.start or 0, index.stop or 0, index.step or 1), vals): self[i] = v
       return
     assert isinstance(val, int)
@@ -260,16 +272,16 @@ class MockMMIOInterface:
 class MockAMGPU(AMDGPU):
   def __init__(self, gpuid:int=0):
     super().__init__(gpuid)
-    self.vram_fd = libc.memfd_create(b"vram", libc.MFD_CLOEXEC)
+    self.vram_fd = memfd("vram")
     os.ftruncate(self.vram_fd, VRAM_SIZE)
     self.vram_addr = libc.mmap(0, VRAM_SIZE, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, self.vram_fd, 0)
     self.vram = (ctypes.c_ubyte * VRAM_SIZE).from_address(self.vram_addr)
-    self.doorbell_fd = libc.memfd_create(b"doorbell", libc.MFD_CLOEXEC)
+    self.doorbell_fd = memfd("doorbell")
     os.ftruncate(self.doorbell_fd, 0x2000)
     self.arch = "rdna4"
     self._sysmem_map:dict[int,int] = {}
     self._next_sysmem_paddr = 0x100000000
-    self.mmu = MockMMU(self)
+    self.mmu, self.host_dma = MockMMU(self), False
     self.mmio = MockMMIOInterface(self)
     self._preboot()
 
@@ -305,6 +317,4 @@ class MockAMGPU(AMDGPU):
     self.vram[tbl_offset:tbl_offset + len(tbl)] = list(tbl)
 
   @property
-  def mc_base(self) -> int:
-    fb_loc_base = self.mmio.gmc.reg('regMMMC_VM_FB_LOCATION_BASE') or 0
-    return (self.mmio.regs.get(fb_loc_base, 0) & 0xFFFFFF) << 24
+  def mc_base(self) -> int: return FB_BASE
